@@ -215,7 +215,7 @@ mod tests {
         let good = dir.join("good.md");
         std::fs::write(
             &good,
-            "## Standing\n\n| Workaround | Hosts | Tracking | Owner | Added | Expires |\n|---|---|---|---|---|---|\n| w | h | jibot-code#3x7y | o | 2026-10-01 | 2026-10-31 |\n",
+            "## Standing\n\n| Workaround | Hosts | Tracking | Upstream | Owner | Added | Reviewed | Expires |\n|---|---|---|---|---|---|---|---|\n| w | h | jibot-code#3x7y | codex-cli 0.154.0 | o | 2026-10-01 | 2026-10-01 | 2026-10-31 |\n",
         )
         .unwrap();
         let good = good.display().to_string();

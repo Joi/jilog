@@ -16,17 +16,24 @@ use std::path::{Path, PathBuf};
 
 use chrono::NaiveDate;
 
-/// The Standing table's header, in order.
-pub const COLUMNS: [&str; 6] = ["Workaround", "Hosts", "Tracking", "Owner", "Added", "Expires"];
+/// The columns every Standing table must have. The table is read by
+/// header name, not position, so a register that adds a column (jibot-code
+/// added Upstream and Reviewed on 2026-11-23, jibot-code#8w3s) still parses;
+/// pinning the whole header made the digest report the register as unchecked
+/// every night after that change (jibot-code#e18j).
+pub const REQUIRED_COLUMNS: [&str; 6] = ["Workaround", "Hosts", "Tracking", "Owner", "Added", "Expires"];
 
-/// One row of a Standing table.
+/// One row of a Standing table. `upstream` and `reviewed` are None when
+/// the register has no such column.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StandingRow {
     pub workaround: String,
     pub hosts: String,
     pub tracking: String,
+    pub upstream: Option<String>,
     pub owner: String,
     pub added: NaiveDate,
+    pub reviewed: Option<NaiveDate>,
     pub expires: NaiveDate,
 }
 
@@ -114,53 +121,80 @@ pub fn parse_standing(text: &str) -> Result<Vec<StandingRow>, String> {
             break;
         }
     }
-    if table.len() < 2 || cells(table[0].1) != COLUMNS {
+    let header = table.first().map(|&(_, l)| cells(l)).unwrap_or_default();
+    let missing: Vec<&str> =
+        REQUIRED_COLUMNS.iter().copied().filter(|c| !header.iter().any(|h| h == c)).collect();
+    if table.len() < 2 || !missing.is_empty() {
+        let missing = if missing.is_empty() { REQUIRED_COLUMNS.to_vec() } else { missing };
         return Err(format!(
-            "the Standing table must have the columns: {}",
-            COLUMNS.join(" | ")
+            "the Standing table must have the columns: {} (missing: {})",
+            REQUIRED_COLUMNS.join(" | "),
+            missing.join(", ")
         ));
     }
+    for (i, h) in header.iter().enumerate() {
+        if header[..i].contains(h) {
+            return Err(format!("line {}: column {h:?} appears twice", table[0].0));
+        }
+    }
+    let col = |name: &str| header.iter().position(|h| h == name);
+    let at = |name: &str| col(name).expect("required column checked above");
+    let (i_work, i_hosts, i_track, i_owner, i_added, i_expires) = (
+        at("Workaround"),
+        at("Hosts"),
+        at("Tracking"),
+        at("Owner"),
+        at("Added"),
+        at("Expires"),
+    );
+    let (i_upstream, i_reviewed) = (col("Upstream"), col("Reviewed"));
     let (sep_lineno, sep) = table[1];
     let sep_cells = cells(sep);
-    if sep_cells.len() != COLUMNS.len() || !sep_cells.iter().all(|c| is_separator_cell(c)) {
+    if sep_cells.len() != header.len() || !sep_cells.iter().all(|c| is_separator_cell(c)) {
         return Err(format!(
             "line {sep_lineno}: the header must be followed by a |---| separator row of {} columns",
-            COLUMNS.len()
+            header.len()
         ));
     }
     let mut rows = Vec::new();
     for &(lineno, line) in &table[2..] {
         let c = cells(line);
-        if c.len() != COLUMNS.len() {
+        if c.len() != header.len() {
             return Err(format!(
                 "line {lineno}: {} columns, expected {}",
                 c.len(),
-                COLUMNS.len()
+                header.len()
             ));
         }
-        if c[0].is_empty() {
+        if c[i_work].is_empty() {
             return Err(format!("line {lineno}: empty Workaround"));
         }
-        if !is_tracking_ref(&c[2]) {
-            return Err(format!("line {lineno}: tracking {:?} is not <project>#<id>", c[2]));
+        if !is_tracking_ref(&c[i_track]) {
+            return Err(format!("line {lineno}: tracking {:?} is not <project>#<id>", c[i_track]));
         }
-        if c[3].is_empty() {
+        if c[i_owner].is_empty() {
             return Err(format!("line {lineno}: empty owner"));
         }
-        let added = date(&c[4], "Added date", lineno)?;
-        let expires = date(&c[5], "Expires date", lineno)?;
+        let added = date(&c[i_added], "Added date", lineno)?;
+        let expires = date(&c[i_expires], "Expires date", lineno)?;
+        let reviewed = i_reviewed.map(|i| date(&c[i], "Reviewed date", lineno)).transpose()?;
         if expires < added {
             return Err(format!("line {lineno}: Expires {expires} is before Added {added}"));
         }
         if (expires - added).num_days() > 30 {
             return Err(format!("line {lineno}: Expires is more than 30 days after Added"));
         }
+        if let Some(reviewed) = reviewed.filter(|r| *r < added) {
+            return Err(format!("line {lineno}: Reviewed {reviewed} is before Added {added}"));
+        }
         rows.push(StandingRow {
-            workaround: c[0].clone(),
-            hosts: c[1].clone(),
-            tracking: c[2].clone(),
-            owner: c[3].clone(),
+            workaround: c[i_work].clone(),
+            hosts: c[i_hosts].clone(),
+            tracking: c[i_track].clone(),
+            upstream: i_upstream.map(|i| c[i].clone()),
+            owner: c[i_owner].clone(),
             added,
+            reviewed,
             expires,
         });
     }
@@ -287,6 +321,70 @@ Seeded on 2026-10-27.
         assert!(bad("| w | h | jibot-code#3x7y | o |").contains("columns"));
         assert!(parse_standing("# nothing\n").unwrap_err().contains("Standing"));
         assert!(parse_standing("## Standing\n\n| A | B |\n|---|---|\n").unwrap_err().contains("columns"));
+    }
+
+    /// jibot-code's register as of 2026-11-23 (jibot-code#8w3s), trimmed:
+    /// the six-column pin rejected this header and the digest raised a
+    /// "was not checked" P0 candidate every night (jibot-code#e18j).
+    const EIGHT_COLUMN_REGISTER: &str = "\
+## Standing
+
+| Workaround | Hosts | Tracking | Upstream | Owner | Added | Reviewed | Expires |
+|------------|-------|----------|----------|-------|-------|----------|---------|
+| Codex cannot run shell commands on macct | macct | jibot-code#3x7y | codex-cli 0.154.0 | macct host | 2026-10-27 | 2026-10-27 | 2026-11-26 |
+| msgvault loses its daemon after a clock step | office broker VM | jibot-code#fv9r | kenn-io/msgvault#844 | office broker | 2026-10-27 | 2026-11-20 | 2026-11-26 |
+
+## Retired
+";
+
+    #[test]
+    fn reads_the_eight_column_register() {
+        let rows = parse_standing(EIGHT_COLUMN_REGISTER).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].tracking, "jibot-code#3x7y");
+        assert_eq!(rows[0].owner, "macct host");
+        assert_eq!(rows[0].upstream.as_deref(), Some("codex-cli 0.154.0"));
+        assert_eq!(rows[1].reviewed, Some(d("2026-11-20")));
+        assert_eq!(rows[1].expires, d("2026-11-26"));
+        // The six-column form still reads, with no Upstream or Reviewed.
+        let old = parse_standing(REGISTER).unwrap();
+        assert_eq!((old[0].upstream.clone(), old[0].reviewed), (None, None));
+    }
+
+    #[test]
+    fn columns_are_found_by_name_not_position() {
+        let rows = parse_standing(
+            "## Standing\n\n| Tracking | Expires | Workaround | Note | Owner | Hosts | Added |\n|---|---|---|---|---|---|---|\n\
+             | jibot-code#3x7y | 2026-10-31 | w | anything | o | h | 2026-10-01 |\n",
+        )
+        .unwrap();
+        assert_eq!(rows[0].workaround, "w");
+        assert_eq!(rows[0].tracking, "jibot-code#3x7y");
+        assert_eq!(rows[0].expires, d("2026-10-31"));
+
+        let missing = parse_standing(
+            "## Standing\n\n| Workaround | Hosts | Tracking | Upstream | Added | Expires |\n|---|---|---|---|---|---|\n",
+        )
+        .unwrap_err();
+        assert!(missing.contains("missing: Owner"), "{missing}");
+        let twice = parse_standing(
+            "## Standing\n\n| Workaround | Hosts | Tracking | Owner | Owner | Added | Expires |\n|---|---|---|---|---|---|---|\n",
+        )
+        .unwrap_err();
+        assert!(twice.contains("\"Owner\" appears twice"), "{twice}");
+    }
+
+    #[test]
+    fn a_bad_reviewed_date_is_rejected() {
+        let bad = |reviewed: &str| {
+            parse_standing(&format!(
+                "## Standing\n\n| Workaround | Hosts | Tracking | Owner | Added | Reviewed | Expires |\n|---|---|---|---|---|---|---|\n\
+                 | w | h | jibot-code#3x7y | o | 2026-10-05 | {reviewed} | 2026-10-20 |\n"
+            ))
+            .unwrap_err()
+        };
+        assert!(bad("soon").contains("Reviewed date"));
+        assert!(bad("2026-10-01").contains("Reviewed 2026-10-01 is before Added"));
     }
 
     #[test]
