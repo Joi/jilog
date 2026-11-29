@@ -30,9 +30,15 @@ pub(crate) const MAX_ERROR_MESSAGE_LENGTH: usize = 500;
 /// Workaround pattern regexes — at most ONE workaround per message; first-match wins.
 /// Whole words only, so "hackathon" and "TODOs.md" do not match
 /// (jibot-code#prq0).
+///
+/// `temporary` counts only when it names a fix, at most one word before the
+/// noun ("a temporary fix", "a temporary manual patch"): bare, it is what an
+/// agent calls a scratch directory, file or copy, and an API overload notice
+/// calls itself "usually temporary". All 13 bare matches in a week of pool
+/// transcripts were of that kind (jibot-code#0j69).
 const WORKAROUND_PATTERNS: &[&str] = &[
     r"(?i)\bfor now\b",
-    r"(?i)\btemporary\b",
+    r"(?i)\btemporary\s+(?:[\w-]+\s+)?(?:fix|workaround|patch|hack|shim|stub|solution|bypass|override|measure|kludge|band-?aid|mitigation)(?:e?s)?\b",
     r"(?i)\bworkarounds?\b",
     r"(?i)\bhard-?coded\b",
     r"(?i)\bTODO\b",
@@ -1984,6 +1990,42 @@ mod tests {
             let out = detect_workarounds(&[assistant(text)], "s1");
             assert_eq!(out.len(), 1, "{text}");
             assert_eq!(out[0].pattern, label);
+        }
+    }
+
+    /// jibot-code#0j69's evidence quotes, copied from the 2026-W48 digests,
+    /// and the shapes a week of pool transcripts used: none is a workaround.
+    const W48_TEMPORARY_LOOKALIKES: &[&str] = &[
+        "Writing the attended prune script (option 2 from the issue) with tests that use real temporary git repos.",
+        "API Error: 529 Overloaded. This is a server-side issue, usually temporary — try again in a moment.",
+        "The build runs from a fresh temporary directory holding only the Dockerfile, which is deleted afterwards.",
+        "The helper writes the record to a temporary file, flushes it to disk, then hard-links it into place.",
+        "Run on macazbd (report mode, from a temporary copy): 85 open reminders before and 85 after.",
+        "The new test runs the script with a temporary home directory.",
+        "I moved the temporary product copy to the Trash, and the working tree is clean.",
+        "Delete the throwaway copy and the temporary builds in /tmp.",
+        "A temporary pool home now picks seats from the real pool.",
+    ];
+
+    #[test]
+    fn workarounds_ignore_temporary_scratch_things() {
+        for text in W48_TEMPORARY_LOOKALIKES {
+            assert!(detect_workarounds(&[assistant(text)], "s1").is_empty(), "{text}");
+        }
+    }
+
+    #[test]
+    fn workarounds_fire_on_a_temporary_fix() {
+        for text in [
+            "A temporary workaround is in place.",
+            "I added a temporary fix to the loader.",
+            "This is a temporary manual patch until upstream ships.",
+            "Two temporary shims keep the old callers working.",
+            "As a Temporary  Band-aid the retry loop stays.",
+        ] {
+            let out = detect_workarounds(&[assistant(text)], "s1");
+            assert_eq!(out.len(), 1, "{text}");
+            assert_eq!(out[0].pattern, "temporary", "{text}");
         }
     }
 
