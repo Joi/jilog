@@ -468,8 +468,10 @@ fn digest_report_json(report: &DigestReport, dry_run: bool) -> serde_json::Value
                 "tracking": e.row.tracking,
                 "workaround": e.row.workaround,
                 "hosts": e.row.hosts,
+                "upstream": e.row.upstream,
                 "owner": e.row.owner,
                 "added": e.row.added.to_string(),
+                "reviewed": e.row.reviewed.map(|d| d.to_string()),
                 "expires": e.row.expires.to_string(),
                 "register": e.register.display().to_string(),
             })).collect::<Vec<_>>(),
@@ -838,9 +840,9 @@ mod tests {
         let reg = dir.join("register.md");
         std::fs::write(
             &reg,
-            "## Standing\n\n| Workaround | Hosts | Tracking | Owner | Added | Expires |\n|---|---|---|---|---|---|\n\
-             | old | h | jibot-code#3x7y | o | 2026-10-01 | 2026-10-31 |\n\
-             | new | h | jibot-code#5db9 | o | 2026-10-27 | 2026-11-26 |\n",
+            "## Standing\n\n| Workaround | Hosts | Tracking | Upstream | Owner | Added | Reviewed | Expires |\n|---|---|---|---|---|---|---|---|\n\
+             | old | h | jibot-code#3x7y | codex-cli 0.154.0 | o | 2026-10-01 | 2026-10-01 | 2026-10-31 |\n\
+             | new | h | jibot-code#5db9 | kenn-io/msgvault#844 | o | 2026-10-27 | 2026-10-27 | 2026-11-26 |\n",
         )
         .unwrap();
         let cfg = JilogConfig::from_toml_str(&format!(
@@ -871,6 +873,8 @@ mod tests {
         assert_eq!(w["standing"], 2);
         assert_eq!(w["expired"][0]["tracking"], "jibot-code#3x7y");
         assert_eq!(w["expired"][0]["expires"], "2026-10-31");
+        assert_eq!(w["expired"][0]["upstream"], "codex-cli 0.154.0");
+        assert_eq!(w["expired"][0]["reviewed"], "2026-10-01");
         assert_eq!(w["problems"][0]["register"], "/nonexistent/jilog/x9k9.md");
         let _ = std::fs::remove_dir_all(&dir);
     }

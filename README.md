@@ -357,7 +357,7 @@ Costs come from agentsview's own pricing (integer `microdollars`, summed with `r
 
 ### Expired workarounds (P0 candidates)
 
-An environment workaround in use instead of a fix gets a row in a register: a markdown file whose `## Standing` table has the columns `Workaround | Hosts | Tracking | Owner | Added | Expires`, with `Expires` at most 30 days after `Added` (the format of jibot-code's `docs/operations/environment-workarounds.md`). List the registers in jilog.toml:
+An environment workaround in use instead of a fix gets a row in a register: a markdown file whose `## Standing` table has at least the columns `Workaround | Hosts | Tracking | Owner | Added | Expires`, with `Expires` at most 30 days after `Added` (the format of jibot-code's `docs/operations/environment-workarounds.md`, which also carries `Upstream` and `Reviewed`). Columns are found by header name, so a register that adds or reorders columns still parses; a `Reviewed` column, when present, must hold dates no earlier than `Added`. List the registers in jilog.toml:
 
 ```toml
 workaround_registers = ["~/repos/jibot-code/docs/operations/environment-workarounds.md"]
@@ -370,7 +370,7 @@ The nightly then reads each register and adds one line to **P0 Alerts** per row 
 - **P0 CANDIDATE**: workaround register `~/repos/jibot-code/docs/operations/environment-workarounds.md` was not checked: cannot read: ...
 ```
 
-These lines count in `p0_count`, and the frontmatter gains `workarounds_standing`, `workarounds_expired` and `workaround_register_problems`; `--json` gains a `workaround_registers` object. With no register configured the digest and JSON are unchanged. `jilog config check` reads each register's shape and warns, exit 1, on one it cannot read. The check is offline: it does not ask the tracker whether a tracking issue is still open.
+These lines count in `p0_count`, and the frontmatter gains `workarounds_standing`, `workarounds_expired` and `workaround_register_problems`; `--json` gains a `workaround_registers` object, whose expired rows carry `upstream` and `reviewed` (null when the register has no such column). With no register configured the digest and JSON are unchanged. `jilog config check` reads each register's shape and warns, exit 1, on one it cannot read. The check is offline: it does not ask the tracker whether a tracking issue is still open.
 
 ---
 
