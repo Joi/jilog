@@ -29,11 +29,6 @@ use serde::Serialize;
 use crate::error::JilogReviewError;
 use crate::signal::Signal;
 
-/// Entries whose first-seen date is older than this many days before the
-/// run date are dropped on save. Every window the nightly jobs use is far
-/// shorter, so a dropped entry can no longer be rescanned.
-pub const LEDGER_RETENTION_DAYS: i64 = 90;
-
 /// FNV-1a, 64-bit. Hand-written because its output must be stable across
 /// Rust versions (std's `DefaultHasher` makes no such promise) and it needs
 /// no new dependency.
@@ -296,14 +291,16 @@ impl SignalLedger {
         &mut slot.flags
     }
 
-    /// Write atomically, dropping entries first seen more than
-    /// [`LEDGER_RETENTION_DAYS`] before `run_date`.
-    pub fn save(&self, path: &Path, run_date: NaiveDate) -> Result<(), JilogReviewError> {
-        let floor = run_date - chrono::Duration::days(LEDGER_RETENTION_DAYS);
+    /// Write atomically. Nothing expires: a processed session is rescanned
+    /// whenever its transcript grows, however long it sat idle, and a
+    /// dropped entry would turn its old signal into a new one on that
+    /// rescan (jibot-code#w3x1). The file grows by about one line per
+    /// signal, a few thousand a month. `run_date` is kept for callers.
+    pub fn save(&self, path: &Path, _run_date: NaiveDate) -> Result<(), JilogReviewError> {
         let mut lines: Vec<String> = self
             .entries
             .iter()
-            .filter(|(_, e)| e.date >= floor && (e.flags.counted || e.flags.filed))
+            .filter(|(_, e)| e.flags.counted || e.flags.filed)
             .map(|(id, e)| {
                 let m = e
                     .session_modified
@@ -509,18 +506,19 @@ mod tests {
     }
 
     #[test]
-    fn retention_drops_entries_past_90_days() {
+    fn old_entries_are_kept() {
+        // A session idle for a year can still grow and be rescanned.
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("p.signals");
         let run = d("2026-10-13");
         let mut l = SignalLedger::empty();
-        l.mark_counted("keep", run - chrono::Duration::days(90), None);
-        l.mark_counted("drop", run - chrono::Duration::days(91), None);
+        l.mark_counted("recent", run - chrono::Duration::days(1), None);
+        l.mark_counted("old", run - chrono::Duration::days(400), None);
         l.save(&path, run).unwrap();
         let back = SignalLedger::load(&path).unwrap();
-        assert!(back.is_counted("keep"));
-        assert!(!back.is_counted("drop"));
-        assert_eq!(back.len(), 1);
+        assert!(back.is_counted("recent"));
+        assert!(back.is_counted("old"));
+        assert_eq!(back.len(), 2);
     }
 
     #[test]

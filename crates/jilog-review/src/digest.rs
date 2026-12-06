@@ -383,6 +383,9 @@ pub fn run_review(
             let (rescan, baseline) = match processed {
                 Some(ref ps) if ps.contains(&handle.session_id) => {
                     match scan_state(&scanned_before, &handle.session_id, handle.modified) {
+                        // Pending in `.retry` or `.render`: read again
+                        // though unchanged, still as a rescan.
+                        ScanState::Unchanged if pending_ids.contains(&handle.session_id) => (true, false),
                         ScanState::Unchanged => {
                             // The session is this reader's: a later reader
                             // must not take it up this run.
@@ -985,6 +988,13 @@ pub fn run_review(
                 .chain(unresolved_pending.iter())
                 .chain(render_entries.keys())
             {
+                // A rescanned session stays processed: the pending entry
+                // brings it back next run as a rescan, so its spend is not
+                // folded again and its old signals keep their times
+                // (jibot-code#w3x1).
+                if rescanned.contains(sid) {
+                    continue;
+                }
                 ps.unmark(sid);
                 if let Some(alias) = aliases.get(sid) {
                     ps.unmark(alias);
@@ -4369,6 +4379,12 @@ mod tests {
         .unwrap();
         let contexts: Vec<&str> = next.corrections.iter().map(|c| c.context.as_str()).collect();
         assert_eq!(contexts, vec![C2], "the new correction reaches the next digest");
+        assert_eq!(next.sessions_scanned, 1, "brought back by `.render` though unchanged");
+        let processed = fs::read_to_string(dir.join("processed-sessions.txt")).unwrap();
+        assert!(processed.lines().any(|l| l == "s"), "a deferred rescan stays processed");
+        let ledger = fs::read_to_string(dir.join("processed-sessions.txt.signals")).unwrap();
+        let t1_stamp = t1.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true);
+        assert!(ledger.lines().any(|l| l.contains(&t1_stamp)), "C1 keeps its time: {ledger}");
         let _ = fs::remove_dir_all(&dir);
     }
 
