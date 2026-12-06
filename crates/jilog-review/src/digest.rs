@@ -13,7 +13,9 @@ use crate::detectors::{
     detect_p0_alerts, detect_workarounds,
 };
 use crate::error::JilogReviewError;
-use crate::signal_ledger::{assign_ids, ledger_path, render_path, KindCounts, LedgerCounts, SignalLedger};
+use crate::signal_ledger::{
+    assign_ids, ledger_path, render_path, scanned_path, KindCounts, LedgerCounts, SignalLedger,
+};
 use crate::health::detect_health_patterns;
 use crate::reader::{ProcessedSessions, Reader, RetrySessions, TranscriptHandle, RETRY_LOOKBACK_CAP_DAYS};
 use crate::signal::{Correction, DeferralSignal, ErrorSignal, PatternSignal, Signal, Workaround};
@@ -290,6 +292,17 @@ pub fn run_review(
         Some(p) => RetrySessions::load(p)?,
         None => RetrySessions::empty(),
     };
+    // Scan watermarks (jibot-code#w3x1): a Claude Code transcript is one
+    // file that grows for as long as the session runs, often for days. With
+    // the processed file alone, a session was read once, on the first night
+    // it was seen, and every turn typed after that was never read: the
+    // nightly reported no corrections for weeks while long interactive
+    // sessions held them.
+    let scanned_file = args.processed_file.as_ref().map(|p| scanned_path(p));
+    let scanned_before = match &scanned_file {
+        Some(p) => RetrySessions::load(p)?,
+        None => RetrySessions::empty(),
+    };
     // One pending set: `.retry` entries (failed creates) and `.render`
     // entries (signals no written digest has rendered) widen discovery,
     // pass the in-window filter and count as pending for the same-date
@@ -328,6 +341,12 @@ pub fn run_review(
     // for a failed session clears its alias too.
     let mut seen_keys: HashSet<String> = HashSet::new();
     let mut aliases: HashMap<String, String> = HashMap::new();
+    // Processed sessions scanned again because their transcript grew. Their
+    // usage was folded into spend on the first scan, and their signals
+    // already counted are not fed to the P0 alarm again.
+    let mut rescanned: HashSet<String> = HashSet::new();
+    // Processed sessions given their first watermark this run.
+    let mut baselined: HashSet<String> = HashSet::new();
 
     for reader in readers {
         let handles = match reader.discover(effective_since) {
@@ -354,12 +373,32 @@ pub fn run_review(
             if seen_keys.contains(&key) {
                 continue;
             }
-            // Skip already-processed sessions (by id or by key).
-            if let Some(ref ps) = processed {
-                if ps.contains(&handle.session_id) || ps.contains(&key) {
-                    continue;
+            // Skip an already-processed session (by id or by key) unless
+            // its transcript changed after the scan that processed it.
+            // Only the reader that processed a session rescans it: ledger
+            // identities carry the reader's own session id, so a copy seen
+            // through another reader (raw rollout, then the archive) would
+            // count its history again under the other id. A session another
+            // reader processed is skipped, as before.
+            let (rescan, baseline) = match processed {
+                Some(ref ps) if ps.contains(&handle.session_id) => {
+                    match scan_state(&scanned_before, &handle.session_id, handle.modified) {
+                        // Pending in `.retry` or `.render`: read again
+                        // though unchanged, still as a rescan.
+                        ScanState::Unchanged if pending_ids.contains(&handle.session_id) => (true, false),
+                        ScanState::Unchanged => {
+                            // The session is this reader's: a later reader
+                            // must not take it up this run.
+                            seen_keys.insert(key.clone());
+                            continue;
+                        }
+                        ScanState::Grown => (true, false),
+                        ScanState::NoWatermark => (true, true),
+                    }
                 }
-            }
+                Some(ref ps) if ps.contains(&key) => continue,
+                _ => (false, false),
+            };
 
             let messages = match reader.load(&handle) {
                 Ok(msgs) => msgs,
@@ -382,6 +421,22 @@ pub fn run_review(
                 }
             };
 
+            if messages.is_empty() && events.is_empty() && rescan {
+                // Its usage was counted on the first scan; only the new
+                // watermark needs recording.
+                if baseline {
+                    baselined.insert(handle.session_id.clone());
+                } else {
+                    sessions_scanned += 1;
+                    rescanned.insert(handle.session_id.clone());
+                }
+                scanned_modified.insert(handle.session_id.clone(), handle.modified);
+                seen_keys.insert(key.clone());
+                if key != handle.session_id {
+                    aliases.insert(handle.session_id.clone(), key.clone());
+                }
+                continue;
+            }
             if messages.is_empty() && events.is_empty() {
                 // Nothing to run detectors on — but a reader may still
                 // report usage for the session (fresheyes 2026-08-26 round
@@ -427,6 +482,36 @@ pub fn run_review(
             let mut workarounds = detect_workarounds(&messages, &handle.session_id);
             let mut deferrals = detect_deferrals(&messages, &handle.session_id);
             let mut patterns = detect_health_patterns(&events, &handle.session_id);
+
+            // Processed before watermarks existed: the turns it holds now
+            // are weeks of history, most never read. Record them in the
+            // ledger as counted and filed, without rendering or filing, and
+            // give the session a watermark; what it grows by from here on is
+            // read as new. Replaying the history would put weeks of signals,
+            // undated, into one night's digest (jibot-code#w3x1).
+            if baseline {
+                if let Some(ref mut led) = ledger {
+                    let signals: Vec<Signal> = corrections
+                        .drain(..)
+                        .map(Signal::Correction)
+                        .chain(errors.drain(..).map(Signal::Error))
+                        .chain(workarounds.drain(..).map(Signal::Workaround))
+                        .chain(deferrals.drain(..).map(Signal::Deferral))
+                        .chain(patterns.drain(..).map(Signal::Pattern))
+                        .collect();
+                    for id in assign_ids(&signals) {
+                        led.mark_counted(&id, args.date, None);
+                        led.mark_filed(&id, args.date, None);
+                    }
+                }
+                baselined.insert(handle.session_id.clone());
+                scanned_modified.insert(handle.session_id.clone(), handle.modified);
+                seen_keys.insert(key.clone());
+                if key != handle.session_id {
+                    aliases.insert(handle.session_id.clone(), key.clone());
+                }
+                continue;
+            }
 
             let seat = reader.seat(&handle);
             for signal in &mut corrections {
@@ -519,8 +604,9 @@ pub fn run_review(
             // warning, not a retry: the session's SIGNALS were already
             // extracted and (if enabled) filed — re-queuing the whole
             // session to recover advisory usage numbers would repeat
-            // tracker operations for observability data.
-            match reader.load_stats(&handle) {
+            // tracker operations for observability data. A rescan skips
+            // them: the first scan folded the session's usage already.
+            match if rescan { Ok(None) } else { reader.load_stats(&handle) } {
                 Ok(Some(stats)) => fold_session_stats(
                     &mut spend,
                     &mut session_costs,
@@ -542,6 +628,9 @@ pub fn run_review(
             if key != handle.session_id {
                 aliases.insert(handle.session_id.clone(), key.clone());
             }
+            if rescan {
+                rescanned.insert(handle.session_id.clone());
+            }
 
             if let Some(ref mut ps) = processed {
                 ps.mark(&handle.session_id);
@@ -553,8 +642,12 @@ pub fn run_review(
     }
 
     // P0 alerts and the persona rollup cover everything detected this run,
-    // seen or new: P0 is a standing alarm (jilog#1xmf).
-    let p0_alerts = detect_p0_alerts(&all_errors);
+    // seen or new: P0 is a standing alarm (jilog#1xmf). The exception is a
+    // session rescanned only because its transcript grew: its errors
+    // already counted were in the alarm on an earlier night, and feeding
+    // them again every night the session runs would keep a P0 alive on old
+    // errors (jibot-code#w3x1). Without a ledger nothing is rescanned.
+    let mut p0_input: Option<Vec<ErrorSignal>> = None;
 
     // Ledger split (jilog#1xmf): a signal without the counted flag is NEW
     // and is rendered; a signal without the filed flag is offered to the
@@ -585,9 +678,20 @@ pub fn run_review(
         // New signals from sessions in the review window (modified at or
         // after the caller's `since`, not the widened discovery start).
         let mut new_in_window = KindCounts::default();
+        let mut p0_errors = Vec::new();
         for (signal, id) in signals.into_iter().zip(ids) {
+            if let Signal::Error(e) = &signal {
+                if !rescanned.contains(&e.session_id) || !led.is_counted(&id) {
+                    p0_errors.push(e.clone());
+                }
+            }
             let modified = scanned_modified.get(signal.session_id()).copied();
-            if let Some(m) = modified {
+            // A signal counted before its session grew keeps the time it
+            // was counted at: it happened then, and restamping it would
+            // pull a long session's history into every window it stays
+            // active in (jibot-code#w3x1).
+            let grown_and_counted = rescanned.contains(signal.session_id()) && led.is_counted(&id);
+            if let (Some(m), false) = (modified, grown_and_counted) {
                 led.note_session(&id, m);
             }
             if !led.is_filed(&id) {
@@ -611,10 +715,12 @@ pub fn run_review(
             }
         }
         to_offer = Some(offer);
+        p0_input = Some(p0_errors);
         // The window is the review's own: sessions modified at or after the
         // caller's `since`, including ones the processed file skipped.
         ledger_counts = Some(LedgerCounts::new(led, args.since, detected, &new_in_window));
     }
+    let p0_alerts = detect_p0_alerts(p0_input.as_deref().unwrap_or(&all_errors));
     let spend = if spend.sessions_with_stats > 0 { Some(spend) } else { None };
     let personas = display_keyed_personas(personas);
 
@@ -670,7 +776,17 @@ pub fn run_review(
             match tracker.create(&signal) {
                 Ok(issue_ref) => {
                     if let Some(id) = id {
-                        filed_ids.push((id, scanned_modified.get(signal.session_id()).copied()));
+                        // A signal counted before its session grew keeps
+                        // its time when it is filed later, as in the ledger
+                        // split above (jibot-code#w3x1).
+                        let keep_time = rescanned.contains(signal.session_id())
+                            && ledger.as_ref().is_some_and(|l| l.is_counted(&id));
+                        let modified = if keep_time {
+                            None
+                        } else {
+                            scanned_modified.get(signal.session_id()).copied()
+                        };
+                        filed_ids.push((id, modified));
                     }
                     // Deferrals are deliberately excluded from digest
                     // annotations (no issue_index entry), matching the
@@ -713,8 +829,15 @@ pub fn run_review(
     // with just the retried subset would delete the rest (fresheyes
     // 2026-08-26 round 3; `.render` joins the set under jilog#1xmf). Computed
     // before any write, because the sidecars below depend on it.
+    //
+    // The same holds for a run that read only sessions it had read before,
+    // because they grew or got their first watermark: the earlier digest
+    // already rendered what they held, and any new signal they hold stays
+    // in `.render` for the next written digest (jibot-code#w3x1).
     let retry_only_run = sessions_scanned > 0
-        && scanned_modified.keys().all(|sid| pending_ids.contains(sid));
+        && scanned_modified.keys().all(|sid| {
+            pending_ids.contains(sid) || rescanned.contains(sid) || baselined.contains(sid)
+        });
     let should_write = !args.dry_run
         && !(digest_path.exists() && (sessions_scanned == 0 || retry_only_run));
 
@@ -865,12 +988,23 @@ pub fn run_review(
                 .chain(unresolved_pending.iter())
                 .chain(render_entries.keys())
             {
+                // A rescanned session stays processed: the pending entry
+                // brings it back next run as a rescan, so its spend is not
+                // folded again and its old signals keep their times
+                // (jibot-code#w3x1).
+                if rescanned.contains(sid) {
+                    continue;
+                }
                 ps.unmark(sid);
                 if let Some(alias) = aliases.get(sid) {
                     ps.unmark(alias);
                 }
             }
             ps.save(pf)?;
+        }
+        if let Some(sf) = &scanned_file {
+            let entries = next_scan_watermarks(scanned_before.entries(), &scanned_modified);
+            RetrySessions::save_entries(sf, &entries)?;
         }
     }
 
@@ -1561,6 +1695,45 @@ fn format_usd(d: &Decimal) -> String {
 /// `count_session`: true on the stats-only path, where the signal-stamping
 /// block (which normally counts the session into the persona rollup) never
 /// runs.
+/// Where a processed session stands against the `.scanned` sidecar.
+#[derive(Debug, PartialEq, Eq)]
+enum ScanState {
+    /// Its transcript has not changed since its last scan: skip it.
+    Unchanged,
+    /// Its transcript changed after its last scan: scan it again; the
+    /// signal ledger keeps what was already counted out of the digest.
+    Grown,
+    /// No watermark under its id: it was processed before watermarks
+    /// existed. It is baselined: read once, its signals recorded as already
+    /// counted. Watermarks never expire, so a session resumed after months
+    /// is rescanned, not baselined.
+    NoWatermark,
+}
+
+/// Compare a processed session's transcript modified time with the one
+/// recorded under its own session id at its last scan (jibot-code#w3x1).
+fn scan_state(scanned: &RetrySessions, session_id: &str, modified: DateTime<Utc>) -> ScanState {
+    match scanned.entries().get(session_id) {
+        Some(last) if modified > *last => ScanState::Grown,
+        Some(_) => ScanState::Unchanged,
+        None => ScanState::NoWatermark,
+    }
+}
+
+/// The `.scanned` sidecar after a run: the earlier watermarks, each
+/// session scanned this run (baselines included) moved to its transcript's
+/// modified time, keyed by the reader's own session id. Nothing expires: the processed file never forgets a session either, and
+/// a processed session without a watermark would be baselined, silently
+/// absorbing whatever it was resumed with.
+fn next_scan_watermarks(
+    before: &HashMap<String, DateTime<Utc>>,
+    scanned_modified: &HashMap<String, DateTime<Utc>>,
+) -> HashMap<String, DateTime<Utc>> {
+    let mut entries = before.clone();
+    entries.extend(scanned_modified.iter().map(|(sid, m)| (sid.clone(), *m)));
+    entries
+}
+
 fn fold_session_stats(
     spend: &mut SpendSummary,
     session_costs: &mut HashMap<String, Decimal>,
@@ -2241,6 +2414,15 @@ mod tests {
         dedupe_key: Option<String>,
     }
 
+    /// One instant per test process: a fixture transcript does not change
+    /// between two runs of a test, so its modified time must not either, or
+    /// every processed fixture session would look grown and be rescanned
+    /// (jibot-code#w3x1).
+    fn fixture_modified() -> DateTime<Utc> {
+        static AT: std::sync::OnceLock<DateTime<Utc>> = std::sync::OnceLock::new();
+        *AT.get_or_init(Utc::now)
+    }
+
     impl Reader for FixtureReader {
         fn name(&self) -> &str {
             "fixture"
@@ -2258,7 +2440,7 @@ mod tests {
             Ok(vec![TranscriptHandle {
                 session_id: self.session_id.clone(),
                 path: PathBuf::from("/nonexistent/fixture.jsonl"),
-                modified: Utc::now(),
+                modified: fixture_modified(),
                 reader_name: "fixture".to_string(),
                 persona: self.persona.clone(),
                 channel: self.channel.clone(),
@@ -2919,7 +3101,7 @@ mod tests {
             Ok(vec![TranscriptHandle {
                 session_id: self.session_id.clone(),
                 path: PathBuf::from("/nonexistent/fixture.jsonl"),
-                modified: Utc::now(),
+                modified: fixture_modified(),
                 reader_name: "stats-only".to_string(),
                 persona: self.persona.clone(),
                 channel: None,
@@ -3939,6 +4121,321 @@ mod tests {
         let r2 = run_review(&readers2, &tracker, &ledger_args(&dir, "2026-10-13", false)).unwrap();
         assert_eq!(r2.errors.len(), 1, "only s3's error is new");
         assert!(r2.p0_alerts.contains_key("web_fetch"), "P0 counts seen errors");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // ---- grown sessions (jibot-code#w3x1) ----
+
+    /// One session whose transcript and modified time a test sets per run,
+    /// as a Claude Code session file grows between two nightlies.
+    struct GrowingReader {
+        session_id: String,
+        key: Option<String>,
+        modified: DateTime<Utc>,
+        messages: Vec<Message>,
+        stats: Option<SessionStats>,
+    }
+
+    impl Reader for GrowingReader {
+        fn name(&self) -> &str {
+            "growing"
+        }
+        fn dedupe_key(&self, handle: &TranscriptHandle) -> String {
+            self.key.clone().unwrap_or_else(|| handle.session_id.clone())
+        }
+        fn discover(&self, _since: DateTime<Utc>) -> Result<Vec<TranscriptHandle>, JilogReviewError> {
+            Ok(vec![TranscriptHandle {
+                session_id: self.session_id.clone(),
+                path: PathBuf::from("/nonexistent/growing.jsonl"),
+                modified: self.modified,
+                reader_name: "growing".to_string(),
+                persona: None,
+                channel: None,
+            }])
+        }
+        fn load(&self, _handle: &TranscriptHandle) -> Result<Vec<Message>, JilogReviewError> {
+            Ok(self.messages.clone())
+        }
+        fn load_stats(&self, _handle: &TranscriptHandle) -> Result<Option<SessionStats>, JilogReviewError> {
+            Ok(self.stats.clone())
+        }
+    }
+
+    fn growing(session: &str, modified: DateTime<Utc>, messages: Vec<Message>) -> Vec<Box<dyn Reader>> {
+        vec![Box::new(GrowingReader {
+            session_id: session.into(),
+            key: None,
+            modified,
+            messages,
+            stats: None,
+        })]
+    }
+
+    fn web_fetch_failure() -> Message {
+        Message {
+            role: Some("tool".into()),
+            content: Some(serde_json::Value::String(r#"{"success": false, "error": "boom"}"#.into())),
+            name: Some("web_fetch".into()),
+        }
+    }
+
+    #[test]
+    fn grown_session_is_rescanned_and_only_the_new_correction_counts() {
+        let dir = test_dir("grown-rescan");
+        let tracker = CountingTracker::new(&[]);
+        let t1 = Utc::now() - chrono::Duration::hours(3);
+        let t2 = Utc::now() - chrono::Duration::hours(1);
+
+        let r1 = run_review(
+            &growing("long", t1, multi_correction_messages(&[C1])),
+            &tracker,
+            &ledger_args(&dir, "2026-12-05", true),
+        )
+        .unwrap();
+        assert_eq!(r1.corrections.len(), 1);
+        let scanned = fs::read_to_string(dir.join("processed-sessions.txt.scanned")).unwrap();
+        assert!(scanned.contains("\tlong\n"), "{scanned}");
+
+        // Unchanged transcript: skipped, as before.
+        let same = run_review(
+            &growing("long", t1, multi_correction_messages(&[C1])),
+            &tracker,
+            &ledger_args(&dir, "2026-12-06", true),
+        )
+        .unwrap();
+        assert_eq!(same.sessions_scanned, 0);
+
+        // The user typed a correction after the first nightly.
+        let r2 = run_review(
+            &growing("long", t2, multi_correction_messages(&[C1, C2])),
+            &tracker,
+            &ledger_args(&dir, "2026-12-07", true),
+        )
+        .unwrap();
+        assert_eq!(r2.sessions_scanned, 1);
+        let contexts: Vec<&str> = r2.corrections.iter().map(|c| c.context.as_str()).collect();
+        assert_eq!(contexts, vec![C2], "the new turn is read, the old one not recounted");
+        assert_eq!(tracker.creates(), vec![C1.to_string(), C2.to_string()], "each filed once");
+        assert!(digest_for(&dir, "2026-12-07").contains("\ncorrections: 1\n"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn processed_session_without_a_watermark_gets_one_without_a_replay() {
+        // A processed file written before `.scanned` existed: the session
+        // is not replayed, but its growth from here on is read.
+        let dir = test_dir("grown-legacy");
+        let tracker = CountingTracker::new(&[]);
+        let t1 = Utc::now() - chrono::Duration::hours(5);
+        let t2 = Utc::now() - chrono::Duration::hours(3);
+        let t3 = Utc::now() - chrono::Duration::hours(1);
+        run_review(
+            &growing("old", t1, multi_correction_messages(&[C1])),
+            &tracker,
+            &ledger_args(&dir, "2026-12-05", false),
+        )
+        .unwrap();
+        fs::remove_file(dir.join("processed-sessions.txt.scanned")).unwrap();
+
+        let r2 = run_review(
+            &growing("old", t2, multi_correction_messages(&[C1, C2])),
+            &tracker,
+            &ledger_args(&dir, "2026-12-06", false),
+        )
+        .unwrap();
+        assert_eq!(r2.sessions_scanned, 0, "no replay of turns from before the upgrade");
+        let scanned = fs::read_to_string(dir.join("processed-sessions.txt.scanned")).unwrap();
+        assert!(scanned.contains("\told\n"), "{scanned}");
+
+        const C3: &str = "that's not the file I meant";
+        let r3 = run_review(
+            &growing("old", t3, multi_correction_messages(&[C1, C2, C3])),
+            &tracker,
+            &ledger_args(&dir, "2026-12-07", false),
+        )
+        .unwrap();
+        assert_eq!(r3.sessions_scanned, 1);
+        let contexts: Vec<&str> = r3.corrections.iter().map(|c| c.context.as_str()).collect();
+        assert_eq!(contexts, vec![C3], "C2 is history, recorded at the baseline");
+        assert_eq!(tracker.creates().len(), 0, "creates were off; the baseline filed nothing");
+        assert_eq!(r3.in_window.as_ref().unwrap().corrections, 2, "C1 and C3, not the baseline's C2");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rescan_does_not_count_spend_twice() {
+        let dir = test_dir("grown-spend");
+        let tracker = CountingTracker::new(&[]);
+        let stats = SessionStats {
+            cost_usd: Some("1.50".into()),
+            input_tokens: 100,
+            output_tokens: 10,
+            ..Default::default()
+        };
+        let reader = |modified, contexts: &[&str]| -> Vec<Box<dyn Reader>> {
+            vec![Box::new(GrowingReader {
+                session_id: "paid".into(),
+                key: None,
+                modified,
+                messages: multi_correction_messages(contexts),
+                stats: Some(stats.clone()),
+            })]
+        };
+        let r1 = run_review(
+            &reader(Utc::now() - chrono::Duration::hours(3), &[C1]),
+            &tracker,
+            &ledger_args(&dir, "2026-12-05", false),
+        )
+        .unwrap();
+        assert_eq!(r1.spend.as_ref().unwrap().sessions_with_stats, 1);
+        let r2 = run_review(
+            &reader(Utc::now() - chrono::Duration::hours(1), &[C1, C2]),
+            &tracker,
+            &ledger_args(&dir, "2026-12-06", false),
+        )
+        .unwrap();
+        assert_eq!(r2.corrections.len(), 1);
+        assert!(r2.spend.is_none(), "the first scan counted this session's spend");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rescan_does_not_feed_counted_errors_to_p0() {
+        let dir = test_dir("grown-p0");
+        let tracker = CountingTracker::new(&[]);
+        let t1 = Utc::now() - chrono::Duration::hours(3);
+        let t2 = Utc::now() - chrono::Duration::hours(1);
+        let sessions = |modified, extra: &[&str]| -> Vec<Box<dyn Reader>> {
+            ["a", "b", "c"]
+                .iter()
+                .map(|s| -> Box<dyn Reader> {
+                    let mut messages = vec![web_fetch_failure()];
+                    messages.extend(multi_correction_messages(extra));
+                    Box::new(GrowingReader {
+                        session_id: (*s).into(),
+                        key: None,
+                        modified,
+                        messages,
+                        stats: None,
+                    })
+                })
+                .collect()
+        };
+        let r1 = run_review(&sessions(t1, &[]), &tracker, &ledger_args(&dir, "2026-12-05", false)).unwrap();
+        assert!(r1.p0_alerts.contains_key("web_fetch"));
+        // All three grow, with no new failure: no P0 from the old errors.
+        let r2 = run_review(&sessions(t2, &[C1]), &tracker, &ledger_args(&dir, "2026-12-06", false)).unwrap();
+        assert_eq!(r2.sessions_scanned, 3);
+        assert_eq!(r2.corrections.len(), 3);
+        assert!(r2.p0_alerts.is_empty(), "{:?}", r2.p0_alerts);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scan_watermarks_never_expire() {
+        let now = Utc::now();
+        let old = now - chrono::Duration::days(400);
+        let before: HashMap<String, DateTime<Utc>> = [("months-old".to_string(), old)].into_iter().collect();
+        let scanned: HashMap<String, DateTime<Utc>> = [("u1".to_string(), now)].into_iter().collect();
+        let next = next_scan_watermarks(&before, &scanned);
+        assert_eq!(next.get("u1"), Some(&now));
+        assert_eq!(next.get("months-old"), Some(&old), "a resumed old session must be rescanned, not baselined");
+
+        let path = test_dir("watermark-state").join("scanned");
+        let _ = fs::create_dir_all(path.parent().unwrap());
+        RetrySessions::save_entries(&path, &next).unwrap();
+        let wm = RetrySessions::load(&path).unwrap();
+        assert_eq!(scan_state(&wm, "u1", now), ScanState::Unchanged);
+        assert_eq!(scan_state(&wm, "u1", now + chrono::Duration::seconds(1)), ScanState::Grown);
+        assert_eq!(scan_state(&wm, "months-old", now), ScanState::Grown);
+        assert_eq!(scan_state(&wm, "never-seen", now), ScanState::NoWatermark);
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn same_date_rerun_of_grown_sessions_keeps_the_digest() {
+        let dir = test_dir("grown-same-date");
+        let tracker = CountingTracker::new(&[]);
+        let t1 = Utc::now() - chrono::Duration::hours(3);
+        let t2 = Utc::now() - chrono::Duration::hours(2);
+        let t3 = Utc::now() - chrono::Duration::hours(1);
+        run_review(&growing("s", t1, multi_correction_messages(&[C1])), &tracker, &ledger_args(&dir, "2026-12-07", false))
+            .unwrap();
+        // Same date, the session grew by an ordinary reply: C1 stays rendered.
+        let mut longer = multi_correction_messages(&[C1]);
+        longer.push(Message { role: Some("assistant".into()), content: Some(serde_json::json!("more")), name: None });
+        run_review(&growing("s", t2, longer), &tracker, &ledger_args(&dir, "2026-12-07", false)).unwrap();
+        assert!(digest_for(&dir, "2026-12-07").contains(C1), "the earlier digest is kept");
+
+        // Same date again, with a new correction: kept for the next digest.
+        run_review(&growing("s", t3, multi_correction_messages(&[C1, C2])), &tracker, &ledger_args(&dir, "2026-12-07", false))
+            .unwrap();
+        assert!(digest_for(&dir, "2026-12-07").contains(C1));
+        let next = run_review(
+            &growing("s", t3, multi_correction_messages(&[C1, C2])),
+            &tracker,
+            &ledger_args(&dir, "2026-12-08", false),
+        )
+        .unwrap();
+        let contexts: Vec<&str> = next.corrections.iter().map(|c| c.context.as_str()).collect();
+        assert_eq!(contexts, vec![C2], "the new correction reaches the next digest");
+        assert_eq!(next.sessions_scanned, 1, "brought back by `.render` though unchanged");
+        let processed = fs::read_to_string(dir.join("processed-sessions.txt")).unwrap();
+        assert!(processed.lines().any(|l| l == "s"), "a deferred rescan stays processed");
+        let ledger = fs::read_to_string(dir.join("processed-sessions.txt.signals")).unwrap();
+        let t1_stamp = t1.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true);
+        assert!(ledger.lines().any(|l| l.contains(&t1_stamp)), "C1 keeps its time: {ledger}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_session_another_reader_processed_is_not_rescanned_under_its_id() {
+        // Raw rollout first, then the archive copy of the same session with a
+        // later modified time (an archive's live session reports now).
+        let dir = test_dir("grown-cross-reader");
+        let tracker = CountingTracker::new(&[]);
+        let t1 = Utc::now() - chrono::Duration::hours(3);
+        let readers = |archive_modified| -> Vec<Box<dyn Reader>> {
+            vec![
+                Box::new(GrowingReader {
+                    session_id: "rollout-2026-u1".into(),
+                    key: Some("u1".into()),
+                    modified: t1,
+                    messages: multi_correction_messages(&[C1]),
+                    stats: None,
+                }),
+                Box::new(GrowingReader {
+                    session_id: "codex:u1".into(),
+                    key: Some("u1".into()),
+                    modified: archive_modified,
+                    messages: multi_correction_messages(&[C1]),
+                    stats: None,
+                }),
+            ]
+        };
+        let r1 = run_review(&readers(t1), &tracker, &ledger_args(&dir, "2026-12-06", false)).unwrap();
+        assert_eq!(r1.corrections.len(), 1);
+        let r2 = run_review(&readers(Utc::now()), &tracker, &ledger_args(&dir, "2026-12-07", false)).unwrap();
+        assert_eq!(r2.sessions_scanned, 0, "{:?}", r2.corrections);
+        assert!(r2.corrections.is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn filing_a_signal_counted_before_its_session_grew_keeps_its_time() {
+        let dir = test_dir("grown-file-later");
+        let tracker = CountingTracker::new(&[]);
+        let t1 = Utc::now() - chrono::Duration::hours(3);
+        let t2 = Utc::now() - chrono::Duration::hours(1);
+        run_review(&growing("s", t1, multi_correction_messages(&[C1])), &tracker, &ledger_args(&dir, "2026-12-06", false))
+            .unwrap();
+        run_review(&growing("s", t2, multi_correction_messages(&[C1, C2])), &tracker, &ledger_args(&dir, "2026-12-07", true))
+            .unwrap();
+        assert_eq!(tracker.creates(), vec![C1.to_string(), C2.to_string()]);
+        let ledger = fs::read_to_string(dir.join("processed-sessions.txt.signals")).unwrap();
+        let stamp = |t: DateTime<Utc>| t.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true);
+        assert_eq!(ledger.lines().filter(|l| l.contains(&format!("\tcf\t{}\t", stamp(t1)))).count(), 1, "{ledger}");
+        assert_eq!(ledger.lines().filter(|l| l.contains(&format!("\tcf\t{}\t", stamp(t2)))).count(), 1, "{ledger}");
         let _ = fs::remove_dir_all(&dir);
     }
 
