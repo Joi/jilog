@@ -1,10 +1,11 @@
 //! Signal ledger — one count and one filing per signal across runs
 //! (jilog#1xmf).
 //!
-//! The processed-sessions file stops a clean session from being rescanned,
-//! but a session can still be scanned again: a failed tracker create puts it
-//! in the `.retry` sidecar, and a session whose new signals no digest has
-//! rendered goes into the `.render` sidecar. Without a ledger every signal
+//! The processed-sessions file stops an unchanged session from being
+//! rescanned, but a session can still be scanned again: its transcript grew
+//! after the last scan (the `.scanned` sidecar), a failed tracker create
+//! put it in the `.retry` sidecar, or it holds new signals no digest has
+//! rendered (the `.render` sidecar). Without a ledger every signal
 //! of such a session was recounted in the next digest and offered to the
 //! tracker again.
 //!
@@ -126,6 +127,14 @@ pub fn ledger_path(processed_file: &Path) -> PathBuf {
 /// digest has rendered yet. Same format as `.retry`.
 pub fn render_path(processed_file: &Path) -> PathBuf {
     sidecar(processed_file, "render")
+}
+
+/// `<processed-file>.scanned`: each processed session's transcript modified
+/// time at its last scan. A processed session whose transcript has changed
+/// since is scanned again, so turns appended after its first nightly are
+/// read (jibot-code#w3x1). Same format as `.retry`.
+pub fn scanned_path(processed_file: &Path) -> PathBuf {
+    sidecar(processed_file, "scanned")
 }
 
 fn sidecar(processed_file: &Path, suffix: &str) -> PathBuf {

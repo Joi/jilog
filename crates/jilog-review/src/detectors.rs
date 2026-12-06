@@ -100,10 +100,12 @@ const P0_DISTINCT_SESSION_THRESHOLD: usize = 3;
 /// failing again", not "check in again" or "thanks again"); `actually` only
 /// leading and followed by a redirect ("actually, use the other file", not
 /// "actually, that sounds great"). Those two use `(?s)`, so the pairing
-/// holds across a line break within one message.
+/// holds across a line break within one message. A question ends a clause
+/// too: "Are you sure we ordered through her? Don't say it's lost" is a
+/// correction the 14-day dry run found missed (jibot-code#w3x1).
 const CORRECTION_PATTERNS: &[&str] = &[
     r"(?i)^no[,.! ]",
-    r"(?i)(^|[.;:!,-]\s*|\band\s+)(just\s+|please\s+)?(don['’]?t|do not)\b",
+    r"(?i)(^|[.;:!?,-]\s*|\band\s+)(just\s+|please\s+)?(don['’]?t|do not)\b",
     r"(?i)\bplease stop\b",
     r"(?i)\bstop (doing|replying|posting|answering|sending|using|adding)\b",
     r"(?i)\bwrong\b",
@@ -129,6 +131,11 @@ const SYSTEM_MARKERS: &[&str] = &[
     "<command-name>",
     "<local-command-stdout>",
     "<task-notification>",
+    // Claude Code's own prompt when it resumes a session after a usage
+    // limit; its "do not repeat work" matched the `do not` marker in 12 of
+    // the 18 corrections a 14-day dry run on one fleet Mac found
+    // (jibot-code#w3x1).
+    "Your claude.ai usage limit has reset.",
 ];
 
 /// Bare confirmations, compared after trimming, lower-casing and stripping
@@ -1057,6 +1064,27 @@ mod tests {
             ])),
             name: None,
         }
+    }
+
+    #[test]
+    fn corrections_dont_after_a_question_counts() {
+        // jibot-code#w3x1: from a 14-day dry run of pool-seat transcripts.
+        let msgs = vec![
+            assistant("I'll tell her the order was lost."),
+            user("Are you sure we ordered through her? Don't say it's lost - just ask for the same size."),
+            assistant("ok"),
+        ];
+        assert_eq!(detect_corrections(&msgs, "s1").len(), 1);
+    }
+
+    #[test]
+    fn corrections_skip_the_usage_limit_resume_prompt() {
+        let msgs = vec![
+            assistant("Usage limit reached."),
+            user("Your claude.ai usage limit has reset. Continue the task you were working on when the limit was reached; do not repeat work that is already complete."),
+            assistant("Continuing."),
+        ];
+        assert!(detect_corrections(&msgs, "s1").is_empty());
     }
 
     #[test]
