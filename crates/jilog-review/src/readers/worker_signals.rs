@@ -1171,8 +1171,15 @@ mod tests {
         std::fs::create_dir(&cwd).unwrap();
         let cwd = cwd.to_string_lossy().into_owned();
 
+        // The server is started inside the directory and the pane inherits
+        // it. `new-session -c` left the pane in the caller's directory on the
+        // Linux runner, and this test is about the probe, not about `-c`.
         let server = TmuxServer(format!("jilog-test-{}-locale", std::process::id()));
-        let started = server.run(&["new-session", "-d", "-c", &cwd, "sh"]);
+        let started = Command::new("tmux")
+            .args(["-L", &server.0, "new-session", "-d", "sh"])
+            .current_dir(&cwd)
+            .output()
+            .expect("tmux must be installed: this test covers the live pane probe");
         assert!(started.status.success(), "tmux new-session: {started:?}");
         let shown = server.run(&["display-message", "-p", "-t", "0", "#{pane_id}"]);
         let pane = String::from_utf8_lossy(&shown.stdout).trim().to_owned();
