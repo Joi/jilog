@@ -78,9 +78,12 @@ host:
   different session and is not this pane's evidence. The turn's timestamp is
   the signal's time;
 - the pane is still sitting in the dispatch worktree, by the liveness watcher's
-  own probe (`tmux -L <socket> display-message -p -t %<pane>`), reading
+  own probe (`tmux -u -L <socket> display-message -p -t %<pane>`), reading
   `#{pane_dead}` alongside `#{pane_current_path}` so a pane kept by
-  `remain-on-exit` does not read as live. The probe is bounded at 15 seconds:
+  `remain-on-exit` does not read as live. `-u` keeps the answer independent of
+  the locale of the process that runs the scan: without it tmux replaces the
+  newline and any non-ASCII byte with `_` outside a UTF-8 locale, and the
+  probe confirms nothing (jilog#d35r). The probe is bounded at 15 seconds:
   an unattended nightly must not be held open by an unresponsive tmux server,
   and a timeout reads as "could not confirm". A server that fails to answer is
   not asked again during that scan, so one unresponsive server costs the scan

@@ -659,6 +659,40 @@ fn run_bounded(mut command: Command, limit: Duration) -> Option<std::process::Ou
     }
 }
 
+/// The tmux call behind the pane probe: is the pane dead, and where is it
+/// sitting. `-u` is load-bearing. Without it a tmux client whose locale is not
+/// UTF-8 sanitizes what `display-message -p` prints, turning the newline
+/// between the two answers and every non-ASCII byte of the path into `_`, and
+/// the reply no longer parses (jilog#d35r). A nightly started by a service
+/// manager usually has no `LANG` at all.
+fn pane_cwd_command(socket: &str, pane: &str) -> Command {
+    let mut command = Command::new("tmux");
+    command.args([
+        "-u",
+        "-L",
+        socket,
+        "display-message",
+        "-p",
+        "-t",
+        &format!("%{pane}"),
+        // A pane kept by remain-on-exit still answers with its last
+        // directory, so ask whether it is dead in the same breath.
+        "#{pane_dead}\n#{pane_current_path}",
+    ]);
+    command
+}
+
+/// The directory in a pane probe's reply, when the pane is alive. Anything
+/// else, a sanitized one-line reply included, is "could not confirm".
+fn parse_pane_cwd(reply: &str) -> Option<String> {
+    let mut lines = reply.lines();
+    if lines.next()?.trim() != "0" {
+        return None;
+    }
+    let cwd = lines.next()?.trim().to_owned();
+    (!cwd.is_empty()).then_some(cwd)
+}
+
 /// The live probe: tmux for the pane, the hook state directory for the files.
 struct LiveHookProbe {
     state_dir: PathBuf,
@@ -673,32 +707,15 @@ impl HookProbe for LiveHookProbe {
         if self.unresponsive.lock().unwrap().contains(socket) {
             return None;
         }
-        let mut command = Command::new("tmux");
-        command.args([
-            "-L",
-            socket,
-            "display-message",
-            "-p",
-            "-t",
-            &format!("%{pane}"),
-            // A pane kept by remain-on-exit still answers with its last
-            // directory, so ask whether it is dead in the same breath.
-            "#{pane_dead}\n#{pane_current_path}",
-        ]);
-        let Some(output) = run_bounded(command, Duration::from_secs(15)) else {
+        let Some(output) = run_bounded(pane_cwd_command(socket, pane), Duration::from_secs(15))
+        else {
             self.unresponsive.lock().unwrap().insert(socket.to_owned());
             return None;
         };
         if !output.status.success() {
             return None;
         }
-        let text = String::from_utf8_lossy(&output.stdout);
-        let mut lines = text.lines();
-        if lines.next()?.trim() != "0" {
-            return None;
-        }
-        let cwd = lines.next()?.trim().to_owned();
-        (!cwd.is_empty()).then_some(cwd)
+        parse_pane_cwd(&String::from_utf8_lossy(&output.stdout))
     }
 
     fn state_present(&self, names: &[String]) -> bool {
@@ -1103,6 +1120,87 @@ mod tests {
         .unwrap();
         assert!(dispatch_state_trust_key(&hooks).is_none());
         assert!(dispatch_state_trust_key(&dir.path().join("absent.json")).is_none());
+    }
+
+    #[test]
+    fn parse_pane_cwd_reads_a_live_pane_only() {
+        assert_eq!(parse_pane_cwd("0\n/w\n").as_deref(), Some("/w"));
+        // A dead pane, an empty directory and an empty reply confirm nothing.
+        assert_eq!(parse_pane_cwd("1\n/w\n"), None);
+        assert_eq!(parse_pane_cwd("0\n\n"), None);
+        assert_eq!(parse_pane_cwd(""), None);
+        // What tmux prints without `-u` in a C locale: silent, never misread.
+        assert_eq!(parse_pane_cwd("0_/w\n"), None);
+    }
+
+    /// A tmux server on its own socket, killed when the guard drops.
+    #[cfg(unix)]
+    struct TmuxServer(String);
+
+    #[cfg(unix)]
+    impl TmuxServer {
+        fn run(&self, args: &[&str]) -> std::process::Output {
+            Command::new("tmux")
+                .args(["-L", &self.0])
+                .args(args)
+                .output()
+                .expect("tmux must be installed: this test covers the live pane probe")
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for TmuxServer {
+        fn drop(&mut self) {
+            // Never panic here: a second panic while unwinding from a failed
+            // setup would abort the whole test process.
+            let _ = Command::new("tmux")
+                .args(["-L", &self.0, "kill-server"])
+                .output();
+        }
+    }
+
+    /// jilog#d35r: the probe's own command line, run the way a service manager
+    /// runs the nightly, with no UTF-8 locale and no `TMUX`. The environment is set on the
+    /// child only, so the other tests in this process are not disturbed.
+    #[cfg(unix)]
+    #[test]
+    fn pane_probe_reads_the_directory_in_a_c_locale() {
+        let dir = tempfile::tempdir().unwrap();
+        // A non-ASCII component: sanitizing would mangle this as well.
+        let cwd = dir.path().join("w\u{f6}rk");
+        std::fs::create_dir(&cwd).unwrap();
+        let cwd = cwd.to_string_lossy().into_owned();
+
+        // The server is started inside the directory and the pane inherits
+        // it. `new-session -c` left the pane in the caller's directory on the
+        // Linux runner, and this test is about the probe, not about `-c`.
+        let server = TmuxServer(format!("jilog-test-{}-locale", std::process::id()));
+        let started = Command::new("tmux")
+            .args(["-L", &server.0, "new-session", "-d", "sh"])
+            .current_dir(&cwd)
+            .output()
+            .expect("tmux must be installed: this test covers the live pane probe");
+        assert!(started.status.success(), "tmux new-session: {started:?}");
+        let shown = server.run(&["display-message", "-p", "-t", "0", "#{pane_id}"]);
+        let pane = String::from_utf8_lossy(&shown.stdout).trim().to_owned();
+        let pane = pane_number(&pane).unwrap_or_else(|| panic!("tmux pane id: {pane:?}"));
+
+        let mut command = pane_cwd_command(&server.0, &pane);
+        command
+            .env("LC_ALL", "C")
+            .env_remove("LANG")
+            .env_remove("LC_CTYPE")
+            // A client that finds TMUX set assumes UTF-8 whatever the locale:
+            // inside a tmux pane this test would pass against the old command.
+            .env_remove("TMUX");
+        let output = run_bounded(command, Duration::from_secs(15)).expect("tmux answers");
+        assert!(output.status.success(), "pane probe: {output:?}");
+        let reply = String::from_utf8_lossy(&output.stdout).into_owned();
+        let seen = parse_pane_cwd(&reply).unwrap_or_else(|| panic!("unparsed reply: {reply:?}"));
+        assert!(
+            same_directory(&seen, &cwd),
+            "probe saw {seen:?}, pane sits in {cwd:?}"
+        );
     }
 
     #[test]
