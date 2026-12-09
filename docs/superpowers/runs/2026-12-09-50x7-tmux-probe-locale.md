@@ -1,12 +1,13 @@
 # Run: 50x7-tmux-probe-locale
 Instruction: Read TASK-jilog#50x7.md in this worktree root, then run `kata show jilog#50x7` and follow the brief and the dispatch rules (/do-it, starting rung floored at medium; review jilog and opsctl, design, deploy, report; this issue's own code deliverable is ONE small jilog change, recommended: the red CI of jilog#d35r).
-Stage: code-review:A
+Stage: committing
 Rung: medium (start-floor medium: dispatch floor. Evaluator verdict: light, hard-trigger none, BR0 REV1 NOV0 INT0 FC1 = 2, Lens: none; the dispatch brief floors a dispatched run at medium, and the higher floor holds)
 Spec: docs/superpowers/specs/2026-12-09-50x7-tmux-probe-locale-design.md   Plan: docs/superpowers/plans/2026-12-09-50x7-tmux-probe-locale.md
 Agency project: — (no mcp__agency__* tools in this session; executed directly, see Notes)
 Kata: jilog#50x7 (code deliverable closes jilog#d35r)
 Last reviewed: spec 8b45f768e612ea2181c90792bc1d6fa0bbfbf73d (pass 1, final; fix is doc text, no delta owed at medium)
 Last reviewed: plan a8eccf9c776e8d8fd25c90ef706c88e3b4226e2a (pass 1, final; fix is doc text)
+Last reviewed: code:A 78a325feda3efc752eb1a91fd5a7f8e694fce4ad (whole branch, pass 1, final) +fix in the following commit
 Pre-handoff review: — (not repoman-managed)
 
 Wall-clock limit: 6 hours from dispatch for review, design and report (brief).
@@ -16,6 +17,7 @@ Completion check: `cargo test` green on GitHub Actions for the pull request, and
 ## Scorecards
 Pass 1 [spec]: 1B/1S/0C/0R · fixed -/- · velocity = (—→2, escalation no)   (fresheyes gpt-6.1-sol/high, run 20261209-052816-af80b7, snapshot 8b45f76. BLOCKER: the regression test passes unfixed when TMUX is set, because a tmux client then assumes UTF-8 → FIXED: the test removes TMUX from the child, spec and plan say why. SUBSTANTIVE: the snapshot commit's message is "do-it review snapshot" → REBUTTED: the snapshot is a dangling review commit that never lands; the real commit carries a descriptive message.)
 Pass 1 [plan]: 1B/0S/0C/0R · fixed -/- · velocity = (—→1, escalation no)   (fresheyes gpt-6.1-sol/high, run 20261209-053217-1505e9, snapshot a8eccf9. BLOCKER: A4 passed tmux's `%0` straight to a builder that adds its own `%` → FIXED in the plan text: strip it with pane_number first, which the test already did.)
+Pass 1 [code:A]: 1B/0S/3C/0R · fixed -/- · velocity = (—→4, escalation no)   (whole branch origin/main...78a325f. Stage 2 fresheyes gpt-6.1-sol/high, run 20261209-053526-bd9c08: one major, the test guard's Drop called a helper that panics when tmux cannot be spawned, so a failed setup would double-panic and abort the test process → FIXED in the next commit by a non-panicking kill-server; test-only, no behaviour change, so no delta pass is owed. Stage 1 subagent: approve, 0B/0S/3C: duplicated test guard (a unit test cannot import the integration test's), an unevenly wrapped comment, internal refs in this ledger (the existing convention); all three left.)
 
 ## Chunks
 - [x] A — tmux pane probe survives a non-UTF-8 locale (code + regression test)

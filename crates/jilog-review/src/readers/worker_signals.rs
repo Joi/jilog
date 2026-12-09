@@ -1151,7 +1151,11 @@ mod tests {
     #[cfg(unix)]
     impl Drop for TmuxServer {
         fn drop(&mut self) {
-            let _ = self.run(&["kill-server"]);
+            // Never panic here: a second panic while unwinding from a failed
+            // setup would abort the whole test process.
+            let _ = Command::new("tmux")
+                .args(["-L", &self.0, "kill-server"])
+                .output();
         }
     }
 
