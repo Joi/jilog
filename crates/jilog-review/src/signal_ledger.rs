@@ -373,14 +373,27 @@ pub struct LedgerCounts {
     /// total, including sessions an earlier run already processed and this
     /// run skipped.
     pub in_window: KindCounts,
+    /// The part of `detected` a written digest had already counted: old
+    /// signals of a session rescanned because its transcript grew, its
+    /// baselined history included (jibot-code#w3x1). They are not rendered
+    /// and stay out of `in_window`, so `detected` above `in_window` with
+    /// this block covering the difference is expected, not a lost signal
+    /// (jibot-code#24jm).
+    pub already_counted: KindCounts,
 }
 
 impl LedgerCounts {
     /// `in_window` = the ledger's counted entries whose session was seen
     /// modified at or after `since`, plus `new_in_window` (this run's new
     /// signals from sessions modified at or after `since`, not yet counted).
-    pub fn new(ledger: &SignalLedger, since: DateTime<Utc>, detected: KindCounts, new_in_window: &KindCounts) -> Self {
-        Self { detected, in_window: ledger.counted_in_window(since).plus(new_in_window) }
+    pub fn new(
+        ledger: &SignalLedger,
+        since: DateTime<Utc>,
+        detected: KindCounts,
+        new_in_window: &KindCounts,
+        already_counted: KindCounts,
+    ) -> Self {
+        Self { detected, in_window: ledger.counted_in_window(since).plus(new_in_window), already_counted }
     }
 }
 
@@ -561,7 +574,7 @@ mod tests {
         l.note_session("correction:zzz:none", t("2026-10-12T20:00:00Z")); // absent: no-op
         assert_eq!(l.counted_in_window(since).corrections, 2);
         let new = KindCounts { corrections: 2, ..Default::default() };
-        let lc = LedgerCounts::new(&l, since, KindCounts::default(), &new);
+        let lc = LedgerCounts::new(&l, since, KindCounts::default(), &new, KindCounts::default());
         assert_eq!(lc.in_window.corrections, 4);
         assert_eq!(lc.in_window.total(), 5);
     }
