@@ -373,12 +373,13 @@ pub struct LedgerCounts {
     /// total, including sessions an earlier run already processed and this
     /// run skipped.
     pub in_window: KindCounts,
-    /// The part of `detected` a written digest had already counted: old
-    /// signals of a session rescanned because its transcript grew, its
-    /// baselined history included (jibot-code#w3x1). They are not rendered
-    /// and stay out of `in_window`, so `detected` above `in_window` with
-    /// this block covering the difference is expected, not a lost signal
-    /// (jibot-code#24jm).
+    /// The part of `detected` the ledger already held as counted: signals an
+    /// earlier digest rendered, and history recorded unrendered at a
+    /// session's baseline (jibot-code#w3x1), seen again because the session
+    /// grew and was rescanned. They are not rendered again, so `detected`
+    /// minus this block is the new count (jibot-code#24jm). It can overlap
+    /// `in_window`: a counted signal whose session time is in the window is
+    /// in both; baselined history, which has no session time, is in neither.
     pub already_counted: KindCounts,
 }
 

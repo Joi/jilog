@@ -1139,8 +1139,8 @@ pub fn render_digest_full(
         buf.push_str(&format!("deferrals_detected: {}\n", d.deferrals));
         buf.push_str(&format!("patterns_detected: {}\n", d.patterns));
     }
-    // Detected minus new: old signals of rescanned sessions, rendered on an
-    // earlier night. Without these lines a reader of the header took
+    // Detected minus new: signals the ledger already held as counted (an
+    // earlier digest's, or a baseline's history). Without these lines a reader of the header took
     // `corrections_detected: 10` beside `corrections_in_window: 0` for ten
     // dropped corrections (jibot-code#24jm).
     if let Some(a) = ledger_counts.map(|lc| &lc.already_counted) {
