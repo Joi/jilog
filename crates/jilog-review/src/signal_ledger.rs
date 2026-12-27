@@ -373,14 +373,28 @@ pub struct LedgerCounts {
     /// total, including sessions an earlier run already processed and this
     /// run skipped.
     pub in_window: KindCounts,
+    /// The part of `detected` the ledger already held as counted: signals an
+    /// earlier digest rendered, and history recorded unrendered at a
+    /// session's baseline (jibot-code#w3x1), seen again because the session
+    /// grew and was rescanned. They are not rendered again, so `detected`
+    /// minus this block is the new count (jibot-code#24jm). It can overlap
+    /// `in_window`: a counted signal whose session time is in the window is
+    /// in both; baselined history, which has no session time, is in neither.
+    pub already_counted: KindCounts,
 }
 
 impl LedgerCounts {
     /// `in_window` = the ledger's counted entries whose session was seen
     /// modified at or after `since`, plus `new_in_window` (this run's new
     /// signals from sessions modified at or after `since`, not yet counted).
-    pub fn new(ledger: &SignalLedger, since: DateTime<Utc>, detected: KindCounts, new_in_window: &KindCounts) -> Self {
-        Self { detected, in_window: ledger.counted_in_window(since).plus(new_in_window) }
+    pub fn new(
+        ledger: &SignalLedger,
+        since: DateTime<Utc>,
+        detected: KindCounts,
+        new_in_window: &KindCounts,
+        already_counted: KindCounts,
+    ) -> Self {
+        Self { detected, in_window: ledger.counted_in_window(since).plus(new_in_window), already_counted }
     }
 }
 
@@ -561,7 +575,7 @@ mod tests {
         l.note_session("correction:zzz:none", t("2026-10-12T20:00:00Z")); // absent: no-op
         assert_eq!(l.counted_in_window(since).corrections, 2);
         let new = KindCounts { corrections: 2, ..Default::default() };
-        let lc = LedgerCounts::new(&l, since, KindCounts::default(), &new);
+        let lc = LedgerCounts::new(&l, since, KindCounts::default(), &new, KindCounts::default());
         assert_eq!(lc.in_window.corrections, 4);
         assert_eq!(lc.in_window.total(), 5);
     }

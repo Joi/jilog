@@ -678,6 +678,7 @@ pub fn run_review(
         // New signals from sessions in the review window (modified at or
         // after the caller's `since`, not the widened discovery start).
         let mut new_in_window = KindCounts::default();
+        let mut already_counted = KindCounts::default();
         let mut p0_errors = Vec::new();
         for (signal, id) in signals.into_iter().zip(ids) {
             if let Signal::Error(e) = &signal {
@@ -698,6 +699,7 @@ pub fn run_review(
                 offer.push((signal.clone(), id.clone()));
             }
             if led.is_counted(&id) {
+                already_counted.add(signal.kind());
                 continue;
             }
             new_sessions.insert(signal.session_id().to_string());
@@ -718,7 +720,7 @@ pub fn run_review(
         p0_input = Some(p0_errors);
         // The window is the review's own: sessions modified at or after the
         // caller's `since`, including ones the processed file skipped.
-        ledger_counts = Some(LedgerCounts::new(led, args.since, detected, &new_in_window));
+        ledger_counts = Some(LedgerCounts::new(led, args.since, detected, &new_in_window, already_counted));
     }
     let p0_alerts = detect_p0_alerts(p0_input.as_deref().unwrap_or(&all_errors));
     let spend = if spend.sessions_with_stats > 0 { Some(spend) } else { None };
@@ -1136,6 +1138,18 @@ pub fn render_digest_full(
         buf.push_str(&format!("workarounds_detected: {}\n", d.workarounds));
         buf.push_str(&format!("deferrals_detected: {}\n", d.deferrals));
         buf.push_str(&format!("patterns_detected: {}\n", d.patterns));
+    }
+    // Detected minus new: signals the ledger already held as counted (an
+    // earlier digest's, or a baseline's history). Without these lines a reader of the header took
+    // `corrections_detected: 10` beside `corrections_in_window: 0` for ten
+    // dropped corrections (jibot-code#24jm).
+    if let Some(a) = ledger_counts.map(|lc| &lc.already_counted) {
+        buf.push_str(&format!("signals_already_counted: {}\n", a.total()));
+        buf.push_str(&format!("corrections_already_counted: {}\n", a.corrections));
+        buf.push_str(&format!("errors_already_counted: {}\n", a.errors));
+        buf.push_str(&format!("workarounds_already_counted: {}\n", a.workarounds));
+        buf.push_str(&format!("deferrals_already_counted: {}\n", a.deferrals));
+        buf.push_str(&format!("patterns_already_counted: {}\n", a.patterns));
     }
     if let Some(w) = ledger_counts.map(|lc| &lc.in_window) {
         buf.push_str(&format!("signals_in_window: {}\n", w.total()));
@@ -4259,6 +4273,12 @@ mod tests {
         assert_eq!(contexts, vec![C3], "C2 is history, recorded at the baseline");
         assert_eq!(tracker.creates().len(), 0, "creates were off; the baseline filed nothing");
         assert_eq!(r3.in_window.as_ref().unwrap().corrections, 2, "C1 and C3, not the baseline's C2");
+        // The rescan detects all three; C1 and the baseline's C2 were
+        // counted before, and the header says so (jibot-code#24jm).
+        let body = digest_for(&dir, "2026-12-07");
+        assert!(body.contains("\ncorrections_detected: 3\n"), "{body}");
+        assert!(body.contains("\ncorrections_already_counted: 2\n"), "{body}");
+        assert!(body.contains("\ncorrections: 1\n"), "{body}");
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -4482,6 +4502,7 @@ mod tests {
         let detected = LedgerCounts {
             detected: KindCounts { corrections: 5, errors: 4, workarounds: 3, deferrals: 2, patterns: 1 },
             in_window: KindCounts { corrections: 9, errors: 8, workarounds: 7, deferrals: 6, patterns: 0 },
+            already_counted: KindCounts { corrections: 4, errors: 3, workarounds: 2, deferrals: 1, patterns: 0 },
         };
         let personas = BTreeMap::from([(
             "jibot@ops".to_string(),
@@ -4504,6 +4525,12 @@ mod tests {
             "\nworkarounds_in_window: 7\n",
             "\ndeferrals_in_window: 6\n",
             "\npatterns_in_window: 0\n",
+            "\nsignals_already_counted: 10\n",
+            "\ncorrections_already_counted: 4\n",
+            "\nerrors_already_counted: 3\n",
+            "\nworkarounds_already_counted: 2\n",
+            "\ndeferrals_already_counted: 1\n",
+            "\npatterns_already_counted: 0\n",
             "\n## Personas (detected)\n",
         ] {
             assert!(with.contains(line), "missing {line:?} in:\n{with}");
@@ -4514,6 +4541,7 @@ mod tests {
         );
         assert!(!without.contains("_detected:"));
         assert!(!without.contains("_in_window:"));
+        assert!(!without.contains("_already_counted:"));
         assert!(without.contains("\n## Personas\n"));
     }
 }
